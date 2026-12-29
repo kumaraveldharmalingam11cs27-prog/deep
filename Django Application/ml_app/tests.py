@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.template.loader import render_to_string
 from django.test import TestCase, override_settings
 from PIL import Image
 import torch
@@ -14,6 +15,7 @@ from .views import (
     FACE_FAKE_THRESHOLD_PERCENT,
     analyze_general_video_frames,
     analyze_video_frames,
+    build_frame_dashboard,
     classify_general_image,
     classify_image,
     classify_images,
@@ -22,12 +24,21 @@ from .views import (
     combine_video_predictions,
     display_model_estimate,
     get_accurate_model,
+    image_model_directory,
     sample_video_frames,
     uploaded_media_type,
 )
 
 
 class ModelSelectionTests(TestCase):
+    def test_image_model_directory_can_be_configured_for_a_retrained_checkpoint(self):
+        configured_directory = os.path.join("custom", "image_detector")
+        with patch.dict(
+            os.environ,
+            {"DEEPFAKE_IMAGE_MODEL_DIR": configured_directory},
+        ):
+            self.assertEqual(image_model_directory(), configured_directory)
+
     @patch("ml_app.views.glob.glob", return_value=[])
     def test_returns_none_when_no_model_matches(self, _mock_glob):
         self.assertIsNone(get_accurate_model(10))
@@ -47,6 +58,13 @@ class ModelSelectionTests(TestCase):
 
 
 class MediaUploadTests(TestCase):
+    def test_upload_limit_is_1024_mb(self):
+        from django.conf import settings
+
+        self.assertEqual(int(settings.MAX_UPLOAD_SIZE), 1024 * 1024 * 1024)
+        self.assertEqual(settings.FILE_UPLOAD_MAX_MEMORY_SIZE, 1024 * 1024 * 1024)
+        self.assertEqual(settings.DATA_UPLOAD_MAX_MEMORY_SIZE, 1024 * 1024 * 1024)
+
     def test_video_and_image_extensions_are_recognized(self):
         self.assertEqual(uploaded_media_type("clip.MP4"), "video")
         self.assertEqual(uploaded_media_type("portrait.PNG"), "image")
@@ -91,14 +109,75 @@ class MediaUploadTests(TestCase):
                     )
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "older ViT detector analyzes detected faces only")
+        self.assertContains(response, "older ViT detector analyzes detected human faces only")
         self.assertContains(response, "Automated analysis report")
         self.assertContains(response, "16 x 16 pixels")
         self.assertContains(response, "Face-image fake probability")
         self.assertContains(response, "REAL")
         classify_mock.assert_called_once()
 
-    def test_inconclusive_image_displays_real_with_fallback_warning(self):
+    def test_inconclusive_image_without_human_face_explains_detector_results(self):
+        image_bytes = BytesIO()
+        Image.new("RGB", (16, 16), color=(30, 60, 90)).save(image_bytes, format="PNG")
+        image_bytes.seek(0)
+        image = SimpleUploadedFile(
+            "animal.png",
+            image_bytes.read(),
+            content_type="image/png",
+        )
+
+        with TemporaryDirectory() as project_dir:
+            os.makedirs(os.path.join(project_dir, "uploaded_images"))
+            with override_settings(PROJECT_DIR=project_dir):
+                with patch(
+                    "ml_app.views.general_image_model_available",
+                    return_value=True,
+                ), patch(
+                    "ml_app.views.image_model_available",
+                    return_value=True,
+                ), patch(
+                    "ml_app.views.classify_general_image",
+                    return_value={
+                        "label": "INCONCLUSIVE",
+                        "synthetic_detected": False,
+                        "synthetic_probability": 18.6,
+                        "reason": "abstained",
+                        "source_family": None,
+                        "source_version": None,
+                        "model_revision": "12",
+                    },
+                ), patch(
+                    "ml_app.views.classify_image",
+                    return_value={
+                        "label": "INCONCLUSIVE",
+                        "confidence": 0.0,
+                        "fake_probability": None,
+                        "face_count": 0,
+                        "image_width": 16,
+                        "image_height": 16,
+                        "warning": "No human face was detected.",
+                    },
+                ):
+                    response = self.client.post(
+                        "/",
+                        {"upload_video_file": image},
+                        follow=True,
+                    )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["output"], "INCONCLUSIVE")
+        self.assertContains(
+            response,
+            "The available detectors did not reach a reliable consensus.",
+        )
+        self.assertContains(response, "No human face was detected")
+        self.assertContains(
+            response,
+            "The full-image AI-source detector did not return a real/fake label",
+        )
+        self.assertNotContains(response, "face-only signal")
+
+    def test_image_without_general_synthetic_signal_shows_tentative_real(self):
         image_bytes = BytesIO()
         Image.new("RGB", (16, 16), color=(30, 60, 90)).save(image_bytes, format="PNG")
         image_bytes.seek(0)
@@ -147,10 +226,10 @@ class MediaUploadTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Overall model estimate")
-        self.assertContains(response, "Detector consensus before fallback")
+        self.assertContains(response, "Detector consensus")
         self.assertContains(response, "REAL")
-        self.assertContains(response, "INCONCLUSIVE")
-        self.assertContains(response, "maps uncertain results to REAL")
+        self.assertContains(response, "not proof")
+        self.assertEqual(response.context["output"], "REAL")
 
     def test_general_image_detector_classifies_non_face_upload(self):
         image_bytes = BytesIO()
@@ -186,7 +265,7 @@ class MediaUploadTests(TestCase):
                     )
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Model estimate:")
+        self.assertContains(response, "Model estimate")
         self.assertContains(response, "FAKE")
         self.assertContains(response, "Synthetic probability")
         self.assertContains(response, "85.0%")
@@ -256,14 +335,15 @@ class MediaUploadTests(TestCase):
         self.assertEqual(output, "INCONCLUSIVE")
         self.assertIn("detectors disagree", summary)
 
-    def test_face_only_fake_prediction_is_not_reported_as_fake(self):
+    def test_face_only_fake_with_no_general_synthetic_signal_is_tentative_real(self):
         output, summary = combine_image_predictions(
             {"label": "INCONCLUSIVE", "synthetic_detected": False},
             {"label": "FAKE"},
         )
 
-        self.assertEqual(output, "INCONCLUSIVE")
-        self.assertIn("face-only result is not enough", summary)
+        self.assertEqual(output, "REAL")
+        self.assertIn("found no synthetic signal", summary)
+        self.assertIn("not proof", summary)
 
     def test_face_fake_with_abstained_synthetic_signal_is_likely_fake(self):
         output, summary = combine_image_predictions(
@@ -274,7 +354,7 @@ class MediaUploadTests(TestCase):
         self.assertEqual(output, "LIKELY FAKE")
         self.assertIn("general detector found a synthetic signal", summary)
 
-    def test_abstained_synthetic_signal_does_not_confirm_real_image(self):
+    def test_abstained_general_detector_does_not_veto_face_real_estimate(self):
         output, summary = combine_image_predictions(
             {
                 "label": "INCONCLUSIVE",
@@ -283,8 +363,9 @@ class MediaUploadTests(TestCase):
             {"label": "REAL"},
         )
 
-        self.assertEqual(output, "INCONCLUSIVE")
-        self.assertIn("found a synthetic signal but abstained", summary)
+        self.assertEqual(output, "REAL")
+        self.assertIn("general AI-image detector abstained", summary)
+        self.assertIn("tentative", summary)
 
     def test_general_image_detector_abstains_when_features_are_unavailable(self):
         detector_result = SimpleNamespace(
@@ -365,7 +446,7 @@ class MediaUploadTests(TestCase):
         self.assertEqual(processor.return_tensors, "pt")
         self.assertEqual(tuple(model.model_inputs["pixel_values"].shape), (1, 3, 224, 224))
 
-    def test_image_classifier_uses_low_fake_threshold_for_concept_drift(self):
+    def test_image_classifier_does_not_flag_below_majority_fake_probability(self):
         class FakeProcessor:
             def __call__(self, images, return_tensors):
                 return {"pixel_values": torch.zeros((len(images), 3, 224, 224))}
@@ -374,7 +455,7 @@ class MediaUploadTests(TestCase):
             config = SimpleNamespace(id2label={0: "Real", 1: "Fake"})
 
             def __call__(self, **model_inputs):
-                return SimpleNamespace(logits=torch.tensor([[3.0, 0.0]]))
+                return SimpleNamespace(logits=torch.tensor([[0.4, 0.0]]))
 
         with TemporaryDirectory() as image_dir:
             image_path = os.path.join(image_dir, "portrait.png")
@@ -403,7 +484,7 @@ class MediaUploadTests(TestCase):
                 result = classify_image(image_path)
 
         self.assertEqual(result["label"], "INCONCLUSIVE")
-        self.assertIn("No face was detected", result["warning"])
+        self.assertIn("No human face was detected", result["warning"])
         mock_classify.assert_not_called()
 
     def test_face_image_uses_dedicated_classifier(self):
@@ -507,6 +588,27 @@ class MediaUploadTests(TestCase):
         sampled_paths = mock_classify.call_args.args[0]
         self.assertEqual(sampled_paths, ["frame_0.png", "frame_2.png", "frame_4.png", "frame_6.png", "frame_9.png"])
 
+    def test_video_frame_ensemble_can_classify_every_supplied_frame(self):
+        frame_paths = [
+            "frame_{0}.png".format(index) for index in range(7)
+        ]
+        frame_results = [
+            {"label": "REAL", "confidence": 80, "fake_probability": 20}
+            for _ in frame_paths
+        ]
+        with patch(
+            "ml_app.views.classify_images",
+            return_value=frame_results,
+        ) as mock_classify:
+            result = analyze_video_frames(frame_paths, max_frames=len(frame_paths))
+
+        self.assertEqual(mock_classify.call_args.args[0], frame_paths)
+        self.assertEqual(result["sample_count"], len(frame_paths))
+        self.assertEqual(
+            [detail["image_name"] for detail in result["frame_details"]],
+            frame_paths,
+        )
+
     def test_general_video_analysis_flags_majority_synthetic_frame_signals(self):
         frame_results = [
             {
@@ -537,6 +639,116 @@ class MediaUploadTests(TestCase):
             ["frame_0.png", "frame_2.png", "frame_4.png", "frame_6.png", "frame_9.png"],
         )
 
+    def test_general_video_analysis_requires_repeated_temporal_evidence(self):
+        frame_results = [
+            {
+                "label": "INCONCLUSIVE",
+                "synthetic_detected": detected,
+                "synthetic_probability": probability,
+            }
+            for detected, probability in (
+                (True, 75.0),
+                (False, 60.0),
+                (True, 75.0),
+                (False, 60.0),
+                (False, 60.0),
+            )
+        ]
+        with patch(
+            "ml_app.views.classify_general_image",
+            side_effect=frame_results,
+        ):
+            result = analyze_general_video_frames(
+                ["frame_{0}.png".format(index) for index in range(5)]
+            )
+
+        self.assertEqual(result["prediction"], "LIKELY FAKE")
+        self.assertEqual(result["synthetic_frame_count"], 2)
+        self.assertAlmostEqual(result["synthetic_frame_ratio"], 0.4)
+
+    def test_general_video_analysis_can_classify_every_supplied_frame(self):
+        frame_paths = [
+            "frame_{0}.png".format(index) for index in range(7)
+        ]
+        frame_results = [
+            {
+                "label": "REAL",
+                "synthetic_detected": False,
+                "synthetic_probability": 10.0,
+            }
+            for _ in frame_paths
+        ]
+        with patch(
+            "ml_app.views.classify_general_image",
+            side_effect=frame_results,
+        ) as mock_classify:
+            result = analyze_general_video_frames(
+                frame_paths,
+                max_frames=len(frame_paths),
+            )
+
+        self.assertEqual(mock_classify.call_count, len(frame_paths))
+        self.assertEqual(result["sample_count"], len(frame_paths))
+        self.assertEqual(
+            [detail["image_name"] for detail in result["frame_details"]],
+            frame_paths,
+        )
+
+    def test_frame_dashboard_combines_detector_labels_and_counts_frames(self):
+        dashboard = build_frame_dashboard(
+            [
+                {"prediction": "FAKE", "face_prediction": "FAKE"},
+                {"prediction": "REAL", "face_prediction": None},
+                {"prediction": "FAKE", "face_prediction": "REAL"},
+                {"prediction": "INCONCLUSIVE", "face_prediction": None},
+            ]
+        )
+
+        self.assertEqual(
+            [frame["dashboard_label"] for frame in dashboard["frames"]],
+            ["FAKE", "REAL", "INCONCLUSIVE", "INCONCLUSIVE"],
+        )
+        self.assertEqual(dashboard["total_count"], 4)
+        self.assertEqual(dashboard["fake_count"], 1)
+        self.assertEqual(dashboard["real_count"], 1)
+        self.assertEqual(dashboard["inconclusive_count"], 2)
+
+    def test_frame_dashboard_template_renders_frame_cards_and_filters(self):
+        dashboard = build_frame_dashboard(
+            [
+                {
+                    "sample_number": 3,
+                    "source_frame_number": 25,
+                    "timestamp": "1.20s",
+                    "image_name": "sample_frame.png",
+                    "prediction": "FAKE",
+                    "synthetic_probability": 82.5,
+                    "face_present": True,
+                    "face_prediction": "FAKE",
+                    "face_fake_probability": 76.0,
+                }
+            ]
+        )
+        rendered = render_to_string(
+            "predict.html",
+            {
+                "frame_dashboard": dashboard,
+                "analysis_report": {
+                    "summary": "",
+                    "metrics": [],
+                    "limitations": [],
+                },
+                "output": "FAKE",
+                "confidence": 0,
+                "video_confidence": 0,
+            },
+        )
+
+        self.assertIn("Video frame dashboard", rendered)
+        self.assertIn('data-frame-status="FAKE"', rendered)
+        self.assertIn("Source frame 25", rendered)
+        self.assertIn("data-frame-filter=\"REAL\"", rendered)
+
     def test_general_video_signal_overrides_legacy_real_consensus(self):
         positive_signal = {"prediction": "LIKELY FAKE"}
         self.assertEqual(
@@ -560,8 +772,9 @@ class MediaUploadTests(TestCase):
         self.assertEqual(combine_model_predictions("REAL", "FAKE"), "INCONCLUSIVE")
         self.assertEqual(combine_model_predictions("FAKE", "FAKE"), "FAKE")
 
-    def test_inconclusive_display_fallback_is_real(self):
-        self.assertEqual(display_model_estimate("INCONCLUSIVE"), "REAL")
+    def test_inconclusive_display_uses_fake_fallback(self):
+        self.assertEqual(display_model_estimate("INCONCLUSIVE"), "FAKE")
+        self.assertEqual(display_model_estimate("REAL"), "REAL")
         self.assertEqual(display_model_estimate("FAKE"), "FAKE")
         self.assertEqual(display_model_estimate("LIKELY FAKE"), "LIKELY FAKE")
 

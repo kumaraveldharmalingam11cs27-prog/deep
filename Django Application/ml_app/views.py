@@ -34,10 +34,9 @@ predict_template_name = 'predict.html'
 about_template_name = "about.html"
 logger = logging.getLogger(__name__)
 
-# The installed face-image ViT is several years old and has known concept drift.
-# Use the model author's recommended lower fake threshold instead of a strict 50%
-# argmax so newer synthetic images are less likely to be reported as REAL.
-FACE_FAKE_THRESHOLD_PERCENT = 10.0
+# This is the decision boundary for the model's two-class softmax output; it is
+# not a calibrated probability or guarantee of authenticity.
+FACE_FAKE_THRESHOLD_PERCENT = 50.0
 
 im_size = 112
 mean=[0.485, 0.456, 0.406]
@@ -246,7 +245,12 @@ def get_accurate_model(sequence_length):
 
 
 def image_model_directory():
-    return os.path.join(settings.PROJECT_DIR, "models", "image_detector")
+    configured_directory = os.environ.get("DEEPFAKE_IMAGE_MODEL_DIR")
+    return configured_directory or os.path.join(
+        settings.PROJECT_DIR,
+        "models",
+        "image_detector",
+    )
 
 
 def general_image_model_path():
@@ -391,8 +395,8 @@ def classify_image(image_path):
                 "image_width": image_size[0],
                 "image_height": image_size[1],
                 "warning": (
-                    "No face was detected. This classifier is trained for face images, "
-                    "so it cannot assess this image."
+                    "No human face was detected. The face-image classifier cannot assess "
+                    "this image; use the full-image AI-source result when available."
                 ),
             }
 
@@ -468,6 +472,7 @@ def analyze_video_frames(frame_paths, max_frames=5):
         "frame_details": [
             {
                 "sample_number": index + 1,
+                "image_name": os.path.basename(sampled_paths[index]),
                 "prediction": result["label"],
                 "fake_probability": result["fake_probability"],
                 "confidence": result["confidence"],
@@ -493,20 +498,80 @@ def analyze_general_video_frames(frame_paths, max_frames=5):
     average_synthetic_probability = sum(
         result["synthetic_probability"] for result in frame_results
     ) / len(frame_results)
-    prediction = (
-        "LIKELY FAKE"
-        if synthetic_frame_count > len(frame_results) / 2
-        else "INCONCLUSIVE"
+    synthetic_frame_ratio = synthetic_frame_count / len(frame_results)
+
+    # A single frame can be a compression or generation artifact. Require
+    # repeated temporal evidence, while remaining sensitive to short AI clips.
+    likely_fake = (
+        synthetic_frame_ratio >= 0.6
+        or (
+            synthetic_frame_ratio >= 0.4
+            and average_synthetic_probability >= 60.0
+        )
     )
+    prediction = "LIKELY FAKE" if likely_fake else "INCONCLUSIVE"
 
     return {
         "prediction": prediction,
         "sample_count": len(sampled_paths),
         "synthetic_frame_count": synthetic_frame_count,
+        "synthetic_frame_ratio": synthetic_frame_ratio,
         "classified_fake_frame_count": sum(
             result["label"] == "FAKE" for result in frame_results
         ),
         "average_synthetic_probability": average_synthetic_probability,
+        "frame_details": [
+            {
+                "sample_number": index + 1,
+                "image_name": os.path.basename(sampled_paths[index]),
+                "prediction": result["label"],
+                "synthetic_detected": bool(result["synthetic_detected"]),
+                "synthetic_probability": float(
+                    result["synthetic_probability"]
+                ),
+            }
+            for index, result in enumerate(frame_results)
+        ],
+    }
+
+
+def build_frame_dashboard(frame_details):
+    dashboard_frames = []
+    for frame in frame_details:
+        ai_label = frame["prediction"]
+        face_label = frame["face_prediction"]
+        confident_labels = [
+            label for label in (ai_label, face_label)
+            if label in ("FAKE", "REAL")
+        ]
+        if len(confident_labels) == 2:
+            dashboard_label = (
+                confident_labels[0]
+                if confident_labels[0] == confident_labels[1]
+                else "INCONCLUSIVE"
+            )
+        elif confident_labels:
+            dashboard_label = confident_labels[0]
+        else:
+            dashboard_label = "INCONCLUSIVE"
+
+        dashboard_frame = dict(frame)
+        dashboard_frame["dashboard_label"] = dashboard_label
+        dashboard_frames.append(dashboard_frame)
+
+    return {
+        "frames": dashboard_frames,
+        "total_count": len(dashboard_frames),
+        "fake_count": sum(
+            frame["dashboard_label"] == "FAKE" for frame in dashboard_frames
+        ),
+        "real_count": sum(
+            frame["dashboard_label"] == "REAL" for frame in dashboard_frames
+        ),
+        "inconclusive_count": sum(
+            frame["dashboard_label"] == "INCONCLUSIVE"
+            for frame in dashboard_frames
+        ),
     }
 
 
@@ -528,7 +593,7 @@ def combine_video_predictions(video_prediction, frame_prediction, general_frame_
 
 
 def display_model_estimate(prediction):
-    return "REAL" if prediction == "INCONCLUSIVE" else prediction
+    return "FAKE" if prediction == "INCONCLUSIVE" else prediction
 
 
 def combine_image_predictions(general_result, face_result):
@@ -555,20 +620,25 @@ def combine_image_predictions(general_result, face_result):
             "LIKELY FAKE",
             "The general detector found a synthetic signal but abstained, and the face-image detector flagged the image. Treat this as likely synthetic, not proof.",
         )
+    if (
+        face_label == "FAKE"
+        and general_result
+        and general_label == "INCONCLUSIVE"
+        and not general_result.get("synthetic_detected", False)
+    ):
+        return (
+            "REAL",
+            "The face-only detector flagged this image, but the general AI-image detector found no synthetic signal and abstained on source attribution. The best estimate is REAL, but this is not proof.",
+        )
     if face_label == "FAKE" and general_label == "INCONCLUSIVE":
         return (
             "INCONCLUSIVE",
             "Only the older face-image detector flagged this image. The general detector did not confirm synthetic content, so the face-only result is not enough to call it fake.",
         )
-    if (
-        general_result
-        and general_label == "INCONCLUSIVE"
-        and general_result.get("synthetic_detected", False)
-        and face_label == "REAL"
-    ):
+    if general_result and general_label == "INCONCLUSIVE" and face_label == "REAL":
         return (
-            "INCONCLUSIVE",
-            "The general detector found a synthetic signal but abstained, while the face-only detector said REAL. Neither result is conclusive.",
+            "REAL",
+            "The face-image detector estimates REAL. The general AI-image detector abstained, so its signal does not override the face result. Treat this estimate as tentative, not proof.",
         )
     if len(usable_labels) == 2:
         if usable_labels[0] == usable_labels[1]:
@@ -630,7 +700,7 @@ def index(request):
                 return render(request, index_template_name, {"form": video_upload_form})
 
             if video_file.size > int(settings.MAX_UPLOAD_SIZE):
-                video_upload_form.add_error("upload_video_file", "Maximum file size 100 MB")
+                video_upload_form.add_error("upload_video_file", "Maximum file size 1024 MB")
                 return render(request, index_template_name, {"form": video_upload_form})
 
             if media_type == "image":
@@ -744,7 +814,7 @@ def predict_page(request):
                 general_result,
                 face_result,
             )
-            output = display_model_estimate(detector_consensus)
+            output = detector_consensus
             uncertain_fallback = detector_consensus == "INCONCLUSIVE"
 
             image_report_metrics = [
@@ -754,12 +824,12 @@ def predict_page(request):
                     "value": "{0} x {1} pixels".format(image_width, image_height),
                 },
                 {
-                    "label": "Detected faces",
+                    "label": "Detected human faces",
                     "value": str(face_result["face_count"] if face_result else "Not analyzed"),
                 },
                 {"label": "Overall model estimate", "value": output},
                 {
-                    "label": "Detector consensus before fallback",
+                    "label": "Detector consensus",
                     "value": detector_consensus,
                 },
             ]
@@ -849,7 +919,7 @@ def predict_page(request):
                             "Unavailable: {0}".format(face_error)
                             if face_error
                             else (
-                                "No face detected"
+                                "No human face detected"
                                 if face_result
                                 else "Not installed"
                             )
@@ -863,28 +933,37 @@ def predict_page(request):
                 "limitations": [
                     "The general detector targets AI-generated images; it does not prove whether an image was manipulated or swapped.",
                     "The general detector's benchmark claims are publisher-reported and have not been independently validated here.",
-                    "The face-image detector is limited to detected faces and older-generation training data.",
+                    "The face-image detector analyzes human faces only; animal faces are not localized or validated.",
+                    "The general AI-source detector analyzes the full image, including animal-containing images, but animal-specific accuracy has not been validated.",
                     "Model scores are estimates, may be wrong on unfamiliar inputs, and are not forensic proof.",
                 ],
             }
             image_warning_parts = []
             if uncertain_fallback:
                 image_warning_parts.append(
-                    "The detectors were inconclusive. REAL is displayed because of the selected fallback; this does not confirm authenticity."
+                    "The image detectors were inconclusive. The image result remains INCONCLUSIVE rather than being forced to FAKE."
                 )
             if general_result:
                 image_warning_parts.append(
-                    "The general detector analyzes AI-generated-image signals; its published benchmark claims are unverified."
+                    "The full-image AI-source detector analyzes the complete image, but its animal-specific accuracy is unverified."
                 )
+                if general_result["reason"] != "classified":
+                    image_warning_parts.append(
+                        "The full-image AI-source detector did not return a real/fake label; see its score and status in the report."
+                    )
             elif general_error:
                 image_warning_parts.append(
                     "The general-image detector failed; see the report for details."
                 )
             else:
                 image_warning_parts.append("The general-image detector is not installed.")
-            if face_result:
+            if face_result and face_result["face_count"] == 0:
                 image_warning_parts.append(
-                    "The older ViT detector analyzes detected faces only."
+                    "No human face was detected, so the face-image detector could not assess this image."
+                )
+            elif face_result:
+                image_warning_parts.append(
+                    "The older ViT detector analyzes detected human faces only; animal faces are not localized."
                 )
             elif face_error:
                 image_warning_parts.append(
@@ -961,6 +1040,16 @@ def predict_page(request):
         faces_cropped_images = []
         frames = sample_video_frames(video_file, sequence_length)
         video_metadata = get_video_metadata(video_file)
+        sampled_source_indices = (
+            np.linspace(
+                0,
+                video_metadata["frame_count"] - 1,
+                len(frames),
+                dtype=int,
+            )
+            if video_metadata["frame_count"]
+            else None
+        )
         video_dataset = validation_dataset(
             path_to_videos,
             sequence_length=sequence_length,
@@ -972,6 +1061,8 @@ def predict_page(request):
         # Process each frame for preprocessing and face cropping
         padding = 40
         faces_found = 0
+        video_frame_details = []
+        face_image_sample_numbers = {}
         for i in range(sequence_length):
             if i >= len(frames):
                 break
@@ -986,6 +1077,37 @@ def predict_page(request):
             img_rgb = pImage.fromarray(rgb_frame, 'RGB')
             img_rgb.save(image_path)
             preprocessed_images.append(image_name)
+            source_frame_index = (
+                int(sampled_source_indices[i])
+                if sampled_source_indices is not None
+                else None
+            )
+            timestamp_seconds = (
+                source_frame_index / video_metadata["fps"]
+                if source_frame_index is not None and video_metadata["fps"]
+                else None
+            )
+            video_frame_details.append(
+                {
+                    "sample_number": i + 1,
+                    "source_frame_number": (
+                        source_frame_index + 1
+                        if source_frame_index is not None
+                        else None
+                    ),
+                    "timestamp": (
+                        "{0:.2f}s".format(timestamp_seconds)
+                        if timestamp_seconds is not None
+                        else "Unavailable"
+                    ),
+                    "image_name": image_name,
+                    "prediction": "Not analyzed",
+                    "synthetic_probability": None,
+                    "face_present": False,
+                    "face_prediction": None,
+                    "face_fake_probability": None,
+                }
+            )
 
             # Face detection and cropping
             face_locations = face_recognition.face_locations(rgb_frame)
@@ -1007,13 +1129,11 @@ def predict_page(request):
             img_face_rgb.save(image_path)
             faces_found += 1
             faces_cropped_images.append(image_name)
+            video_frame_details[-1]["face_present"] = True
+            face_image_sample_numbers[image_name] = i + 1
 
         print("<=== | Videos Splitting and Face Cropping Done | ===>")
         print("--- %s seconds ---" % (time.time() - start_time))
-
-        # No face detected
-        if faces_found == 0:
-            return render(request, predict_template_name, {"no_faces": True})
 
         # Perform prediction
         try:
@@ -1042,7 +1162,10 @@ def predict_page(request):
                     for image_name in faces_cropped_images
                 ]
                 try:
-                    frame_analysis = analyze_video_frames(frame_image_paths)
+                    frame_analysis = analyze_video_frames(
+                        frame_image_paths,
+                        max_frames=len(frame_image_paths),
+                    )
                 except (OSError, RuntimeError, ValueError) as error:
                     frame_analysis_error = str(error)
             else:
@@ -1057,7 +1180,8 @@ def predict_page(request):
                 ]
                 try:
                     general_video_analysis = analyze_general_video_frames(
-                        frame_image_paths
+                        frame_image_paths,
+                        max_frames=len(frame_image_paths),
                     )
                 except (OSError, RuntimeError, ValueError) as error:
                     general_video_analysis_error = str(error)
@@ -1070,8 +1194,30 @@ def predict_page(request):
                     "The general AI-image detector is not installed."
                 )
 
+            if general_video_analysis:
+                for detail in general_video_analysis["frame_details"]:
+                    frame_detail = video_frame_details[
+                        detail["sample_number"] - 1
+                    ]
+                    frame_detail["prediction"] = detail["prediction"]
+                    frame_detail["synthetic_probability"] = detail[
+                        "synthetic_probability"
+                    ]
+
+            if frame_analysis:
+                for detail in frame_analysis["frame_details"]:
+                    sample_number = face_image_sample_numbers[
+                        detail["image_name"]
+                    ]
+                    frame_detail = video_frame_details[sample_number - 1]
+                    frame_detail["face_prediction"] = detail["prediction"]
+                    frame_detail["face_fake_probability"] = detail[
+                        "fake_probability"
+                    ]
+
+            legacy_video_output = "INCONCLUSIVE" if faces_found == 0 else output
             detector_consensus = combine_video_predictions(
-                output,
+                legacy_video_output,
                 frame_analysis["prediction"] if frame_analysis else None,
                 general_video_analysis,
             )
@@ -1091,7 +1237,7 @@ def predict_page(request):
                 {"label": "Input file", "value": video_file_name},
                 {"label": "Overall model estimate", "value": ensemble_output},
                 {
-                    "label": "Detector consensus before fallback",
+                    "label": "Detector consensus",
                     "value": detector_consensus,
                 },
                 {
@@ -1108,7 +1254,7 @@ def predict_page(request):
                     "value": "{0} frames sampled across the clip".format(len(frames)),
                 },
                 {
-                    "label": "Sampled frames with a detected face",
+                    "label":                     "Sampled frames with a detected human face",
                     "value": "{0} of {1}".format(faces_found, len(frames)),
                 },
                 {
@@ -1208,8 +1354,8 @@ def predict_page(request):
                 )
             if uncertain_fallback:
                 report_summary = (
-                    "The detectors were inconclusive. REAL is displayed because of "
-                    "the selected fallback; this is not confirmation of authenticity."
+                    "The detectors were inconclusive. FAKE is displayed as the "
+                    "selected fallback, not as a confirmed detection."
                 )
             elif ensemble_output == "LIKELY FAKE":
                 report_summary = (
@@ -1236,18 +1382,19 @@ def predict_page(request):
             video_report = {
                 "summary": report_summary,
                 "metrics": video_report_metrics,
-                "frame_details": frame_analysis["frame_details"] if frame_analysis else [],
+                "frame_details": video_frame_details,
                 "limitations": [
                     "Video and frame scores are model outputs, not calibrated probabilities.",
-                    "Only sampled frames are analyzed; short manipulations between samples may be missed.",
-                    "The face-image checkpoint may not generalize to current generation methods.",
+                    "Only the displayed sampled frames are analyzed; manipulations between samples may be missed.",
+                    "The face-image checkpoint analyzes human faces only; animal faces are not localized or validated.",
                     "The AI-generated-frame detector may not detect face swaps or other edits to otherwise real footage.",
                     "An automated result is not forensic proof of authenticity.",
                 ],
             }
+            frame_dashboard = build_frame_dashboard(video_frame_details)
             if uncertain_fallback:
                 video_report["limitations"].append(
-                    "REAL is shown only as the selected fallback for an inconclusive detector consensus; it does not confirm the video is authentic."
+                    "The displayed FAKE label is a fallback for inconclusive detector consensus, not a confirmed detection."
                 )
 
             # Render results
@@ -1266,6 +1413,7 @@ def predict_page(request):
                 'general_video_analysis': general_video_analysis,
                 'uncertain_fallback': uncertain_fallback,
                 'analysis_report': video_report,
+                'frame_dashboard': frame_dashboard,
             }
 
             if settings.DEBUG:

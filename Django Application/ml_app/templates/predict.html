@@ -34,27 +34,6 @@
                 {% endif %}
             </div>
 
-            {% if not image_prediction %}
-            <div class="result-card frame-strip-card">
-                <h3>Frames sampled across video</h3>
-                <div class="frame-strip">
-                    {% for each_image in preprocessed_images %}
-                    <img src="{% static each_image %}" alt="Sampled video frame {{ forloop.counter }}" />
-                    {% endfor %}
-                </div>
-            </div>
-
-            {% if faces_cropped_images %}
-            <div class="result-card frame-strip-card">
-                <h3>Face-cropped frames</h3>
-                <div class="frame-strip">
-                    {% for each_image in faces_cropped_images %}
-                    <img src="{% static each_image %}" alt="Cropped face frame {{ forloop.counter }}" />
-                    {% endfor %}
-                </div>
-            </div>
-            {% endif %}
-            {% endif %}
         </div>
 
         <aside class="result-card verdict-card">
@@ -67,6 +46,7 @@
             <div class="verdict-value fake">{{ output }}</div>
             {% endif %}
 
+            {% if not uncertain_fallback %}
             {% if video_confidence or confidence %}
             <div class="confidence-line">
                 <span>Model confidence</span>
@@ -76,11 +56,12 @@
                 <span style="width: {{ video_confidence|default:confidence|floatformat:0 }}%"></span>
             </div>
             {% endif %}
+            {% endif %}
 
             {% if frame_analysis %}
             <div class="analysis-summary">
                 <strong>Video model:</strong> {{ video_output }} ({{ video_confidence }}%)<br>
-                <strong>Frame model:</strong> {{ frame_analysis.prediction }} across {{ frame_analysis.sample_count }} sampled face frames.<br>
+                <strong>Human-face model:</strong> {{ frame_analysis.prediction }} across {{ frame_analysis.sample_count }} sampled human-face frames.<br>
                 <strong>Average fake probability:</strong> {{ frame_analysis.fake_probability|floatformat:1 }}%
                 {% if general_video_analysis %}
                 <br><strong>AI-frame signal:</strong> {{ general_video_analysis.synthetic_frame_count }} of {{ general_video_analysis.sample_count }} frames
@@ -88,13 +69,17 @@
             </div>
             {% elif not image_prediction %}
             <div class="analysis-summary">
-                Face-frame analysis was unavailable: {{ frame_analysis_error }}. Showing the video model result only.
+                Face-frame analysis was unavailable: {{ frame_analysis_error }}. Per-frame AI-source results are shown in the dashboard when available.
             </div>
             {% endif %}
 
             {% if uncertain_fallback %}
             <div class="alert alert-warning mt-3 analysis-alert">
-                Detector consensus was inconclusive. REAL is shown only because the selected fallback maps uncertain results to REAL.
+                {% if image_prediction %}
+                The available detectors did not reach a reliable consensus. This is not a confirmed REAL or FAKE classification.
+                {% else %}
+                Detector consensus was inconclusive. FAKE is shown as the selected fallback, not as a confirmed detection.
+                {% endif %}
             </div>
             {% endif %}
 
@@ -113,33 +98,6 @@
                         {% endfor %}
                     </tbody>
                 </table>
-                {% if analysis_report.frame_details %}
-                <details class="mb-3">
-                    <summary>View sampled face-frame scores</summary>
-                    <div class="table-responsive mt-2">
-                        <table class="table table-sm table-bordered">
-                            <thead>
-                                <tr>
-                                    <th scope="col">Sample</th>
-                                    <th scope="col">Estimate</th>
-                                    <th scope="col">Fake probability</th>
-                                    <th scope="col">Confidence</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {% for frame in analysis_report.frame_details %}
-                                <tr>
-                                    <td>{{ frame.sample_number }}</td>
-                                    <td>{{ frame.prediction }}</td>
-                                    <td>{{ frame.fake_probability|floatformat:1 }}%</td>
-                                    <td>{{ frame.confidence|floatformat:1 }}%</td>
-                                </tr>
-                                {% endfor %}
-                            </tbody>
-                        </table>
-                    </div>
-                </details>
-                {% endif %}
                 <h4>Limitations</h4>
                 <ul>
                     {% for limitation in analysis_report.limitations %}
@@ -150,6 +108,84 @@
             {% endif %}
         </aside>
     </div>
+
+    {% if frame_dashboard %}
+    <section class="frame-dashboard result-card" aria-labelledby="frame-dashboard-title">
+        <div class="frame-dashboard-heading">
+            <div>
+                <span class="verdict-label">Frame-level results</span>
+                <h2 id="frame-dashboard-title">Video frame dashboard</h2>
+                <p>The AI-source detector evaluates each full frame. The face-crop detector evaluates human faces only.</p>
+            </div>
+            <span class="frame-dashboard-total">{{ frame_dashboard.total_count }} sampled frames</span>
+        </div>
+
+        <div class="frame-dashboard-stats" aria-label="Frame result counts">
+            <div class="frame-dashboard-stat fake">
+                <span>Fake</span>
+                <strong>{{ frame_dashboard.fake_count }}</strong>
+            </div>
+            <div class="frame-dashboard-stat real">
+                <span>Real</span>
+                <strong>{{ frame_dashboard.real_count }}</strong>
+            </div>
+            <div class="frame-dashboard-stat inconclusive">
+                <span>Inconclusive</span>
+                <strong>{{ frame_dashboard.inconclusive_count }}</strong>
+            </div>
+            <div class="frame-dashboard-stat total">
+                <span>Sampled frames</span>
+                <strong>{{ frame_dashboard.total_count }}</strong>
+            </div>
+        </div>
+
+        <div class="frame-dashboard-toolbar">
+            <strong>Frame results</strong>
+            <div class="frame-dashboard-filters" role="group" aria-label="Filter frames">
+                <button class="frame-filter active" type="button" data-frame-filter="ALL" aria-pressed="true">All</button>
+                <button class="frame-filter" type="button" data-frame-filter="FAKE" aria-pressed="false">Fake</button>
+                <button class="frame-filter" type="button" data-frame-filter="REAL" aria-pressed="false">Real</button>
+                <button class="frame-filter" type="button" data-frame-filter="INCONCLUSIVE" aria-pressed="false">Inconclusive</button>
+            </div>
+        </div>
+
+        <div class="frame-dashboard-grid">
+            {% for frame in frame_dashboard.frames %}
+            <article class="frame-dashboard-card" data-frame-status="{{ frame.dashboard_label }}">
+                <div class="frame-dashboard-image">
+                    <img src="{% static frame.image_name %}" alt="Sampled video frame {{ frame.sample_number }}" loading="lazy" />
+                    <span class="frame-status {{ frame.dashboard_label|lower }}">{{ frame.dashboard_label }}</span>
+                </div>
+                <div class="frame-dashboard-card-body">
+                    <div class="frame-dashboard-card-title">
+                        <strong>Sample {{ frame.sample_number }}</strong>
+                        <span>{{ frame.timestamp }}</span>
+                    </div>
+                    {% if frame.source_frame_number %}
+                    <p class="frame-source-number">Source frame {{ frame.source_frame_number }}</p>
+                    {% endif %}
+                    <div class="frame-detector-result">
+                        <span>AI-source detector</span>
+                        <strong class="frame-label {{ frame.prediction|lower }}">{{ frame.prediction }}</strong>
+                    </div>
+                    <div class="frame-detector-result">
+                        <span>Human-face detector</span>
+                        <strong class="frame-label {% if frame.face_prediction %}{{ frame.face_prediction|lower }}{% endif %}">
+                            {% if frame.face_present %}{{ frame.face_prediction|default:"Not analyzed" }}{% else %}No human face{% endif %}
+                        </strong>
+                    </div>
+                    <div class="frame-dashboard-probabilities">
+                        <span>AI synthetic signal: {% if frame.synthetic_probability != None %}{{ frame.synthetic_probability|floatformat:1 }}%{% else %}Unavailable{% endif %}</span>
+                        <span>Face fake score: {% if frame.face_fake_probability != None %}{{ frame.face_fake_probability|floatformat:1 }}%{% else %}Unavailable{% endif %}</span>
+                    </div>
+                </div>
+            </article>
+            {% endfor %}
+        </div>
+        <p class="frame-results-note">The full-frame detector also processes frames containing animals, but animal-specific accuracy is unverified. The face-crop detector is human-only. Inconclusive includes detector disagreement, abstention, or unavailable models. Only sampled frames are analyzed.</p>
+        <p class="frame-dashboard-empty" hidden>No frames match this filter.</p>
+    </section>
+    {% endif %}
 </div>
 {% endif %}
 {% endblock %}
@@ -201,4 +237,34 @@ $(document).ready(function () {
     video.addEventListener("paused", () => clearTimeout(detectionTimeout));
 });
 </script>
+{% if frame_dashboard %}
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+    const filterButtons = document.querySelectorAll("[data-frame-filter]");
+    const frameCards = document.querySelectorAll(".frame-dashboard-card");
+    const emptyMessage = document.querySelector(".frame-dashboard-empty");
+
+    filterButtons.forEach(function (button) {
+        button.addEventListener("click", function () {
+            const selectedFilter = button.dataset.frameFilter;
+            let visibleCount = 0;
+
+            filterButtons.forEach(function (filterButton) {
+                const isSelected = filterButton === button;
+                filterButton.classList.toggle("active", isSelected);
+                filterButton.setAttribute("aria-pressed", String(isSelected));
+            });
+
+            frameCards.forEach(function (card) {
+                const shouldShow = selectedFilter === "ALL"
+                    || card.dataset.frameStatus === selectedFilter;
+                card.hidden = !shouldShow;
+                if (shouldShow) visibleCount += 1;
+            });
+            emptyMessage.hidden = visibleCount > 0;
+        });
+    });
+});
+</script>
+{% endif %}
 {% endblock %}

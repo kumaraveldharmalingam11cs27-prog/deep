@@ -22,6 +22,69 @@ Some of the dataset we used are listed below:
   - Train the model
   - Test the model
   - save the model in .pt file
+
+## Fine-tune the image detector
+
+The existing image checkpoint was trained on older data and may miss newer
+generators or face-manipulation methods. Fine-tuning requires a current,
+correctly labeled image dataset; it cannot learn patterns that are not
+represented in the training examples.
+
+Use this folder layout. Keep images from the same person, source video, and
+generation run within only one split. For a meaningful test, reserve entire
+generators and manipulation sources for validation or test where possible.
+
+```text
+dataset/
+  train/
+    real/
+      camera_or_source/
+    fake/
+      ai_generated/
+        generator_name/
+      face_manipulated/
+        method_or_dataset/
+  validation/
+    real/
+      camera_or_source/
+    fake/
+      ai_generated/
+        generator_name/
+      face_manipulated/
+        method_or_dataset/
+  test/
+    real/
+      camera_or_source/
+    fake/
+      ai_generated/
+        generator_name/
+      face_manipulated/
+        method_or_dataset/
+```
+
+Each split must include real images and both fake categories. Use a GPU if
+available; fine-tuning a ViT on CPU will be slow. From the repository root:
+
+```powershell
+& ".\Django Application\venv\Scripts\python.exe" ".\Model Creation\train_image_detector.py" --dataset-dir "D:\path\to\dataset"
+```
+
+The script selects checkpoints using validation fake-class F1 (then fake
+recall and accuracy), and reports overall and per-fake-category/source metrics
+on the held-out test set. In particular, review `false_real_count` and
+`fake_recall`; these expose fake images the model still labels real. Results
+are evidence for the supplied test data, not a guarantee for unseen generators.
+
+Training writes a separate Hugging Face-compatible checkpoint to
+`Django Application/models/image_detector_retrained` and does not replace the
+current model. After reviewing the test results, point the app to it with an
+absolute path and restart the app:
+
+```powershell
+$env:DEEPFAKE_IMAGE_MODEL_DIR = (Resolve-Path ".\Django Application\models\image_detector_retrained").Path
+```
+
+The default app model directory remains `Django Application/models/image_detector`.
  ## Predict 
   - Load the saved pytorch model
   - Predict the output based in trained weights.
